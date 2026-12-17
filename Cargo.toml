@@ -1,0 +1,8 @@
+[package]
+name = "rs-web-server"
+version = "0.1.0"
+edition = "2021"
+description = "Multi-threaded HTTP/1.1 server supporting Range 206, chunked transfer, and Keep-Alive"
+license = "MIT"
+
+[dependencies]

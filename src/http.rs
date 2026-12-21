@@ -265,7 +265,10 @@ enum LineRead {
     TooLong,
 }
 
-fn read_line_bounded<R: Read>(reader: &mut BufReader<R>, max_bytes: usize) -> io::Result<LineRead> {
+fn read_line_bounded<R: Read>(
+    reader: &mut BufReader<R>,
+    max_bytes: usize,
+) -> Result<LineRead, HttpParseError> {
     let mut buf = Vec::new();
     loop {
         let available = reader.fill_buf()?;
@@ -274,7 +277,7 @@ fn read_line_bounded<R: Read>(reader: &mut BufReader<R>, max_bytes: usize) -> io
                 return Ok(LineRead::Eof);
             }
             let s = String::from_utf8(buf)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 line"))?;
+                .map_err(|_| HttpParseError::BadRequest("non-UTF-8 HTTP line".to_string()))?;
             return Ok(LineRead::Line(s));
         }
 
@@ -287,7 +290,7 @@ fn read_line_bounded<R: Read>(reader: &mut BufReader<R>, max_bytes: usize) -> io
             buf.extend_from_slice(&available[..take]);
             reader.consume(take);
             let s = String::from_utf8(buf)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 line"))?;
+                .map_err(|_| HttpParseError::BadRequest("non-UTF-8 HTTP line".to_string()))?;
             return Ok(LineRead::Line(s));
         }
 
@@ -358,7 +361,8 @@ pub fn read_request_strict<R: Read>(
         None => (target.to_string(), String::new()),
     };
 
-    let mut headers = HashMap::new();
+    let mut headers: HashMap<String, String> = HashMap::new();
+    let mut header_line_count = 0usize;
     let mut total_header_bytes = 0usize;
     let mut terminated = false;
 
@@ -373,14 +377,18 @@ pub fn read_request_strict<R: Read>(
         if total_header_bytes > limits.max_header_bytes {
             return Err(HttpParseError::HeadersTooLarge);
         }
+        if !line.ends_with('\n') {
+            break;
+        }
         let clean = line.trim_end_matches(['\r', '\n']);
         if clean.is_empty() {
             terminated = true;
             break;
         }
-        if headers.len() >= limits.max_header_count {
+        if header_line_count >= limits.max_header_count {
             return Err(HttpParseError::HeadersTooLarge);
         }
+        header_line_count += 1;
         let Some((k, v)) = clean.split_once(':') else {
             return Err(HttpParseError::BadRequest(
                 "malformed header line".to_string(),
@@ -391,7 +399,22 @@ pub fn read_request_strict<R: Read>(
                 "invalid header name".to_string(),
             ));
         }
-        headers.insert(k.to_ascii_lowercase(), v.trim().to_string());
+        let key = k.to_ascii_lowercase();
+        let val = v.trim();
+        if let Some(existing) = headers.get_mut(&key) {
+            if matches!(
+                key.as_str(),
+                "content-length" | "host" | "transfer-encoding"
+            ) {
+                return Err(HttpParseError::BadRequest(format!(
+                    "duplicate {key} header"
+                )));
+            }
+            existing.push_str(", ");
+            existing.push_str(val);
+        } else {
+            headers.insert(key, val.to_string());
+        }
     }
 
     if !terminated {
@@ -423,6 +446,11 @@ pub fn read_request_strict<R: Read>(
         }
         read_chunked_body_bounded(reader, limits.max_body_bytes)?
     } else if let Some(cl_raw) = headers.get("content-length") {
+        if cl_raw.is_empty() || !cl_raw.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(HttpParseError::BadRequest(
+                "invalid Content-Length".to_string(),
+            ));
+        }
         let len = cl_raw
             .parse::<usize>()
             .map_err(|_| HttpParseError::BadRequest("invalid Content-Length".to_string()))?;
@@ -477,8 +505,8 @@ fn read_chunked_body_bounded<R: Read>(
             .next()
             .unwrap_or("")
             .trim();
-        if hex_part.is_empty() {
-            return Err(HttpParseError::BadRequest("empty chunk size".to_string()));
+        if hex_part.is_empty() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(HttpParseError::BadRequest("invalid chunk size".to_string()));
         }
         let chunk_len = usize::from_str_radix(hex_part, 16)
             .map_err(|_| HttpParseError::BadRequest("invalid chunk size".to_string()))?;
@@ -489,6 +517,9 @@ fn read_chunked_body_bounded<R: Read>(
                     LineRead::Eof => break,
                     LineRead::TooLong => return Err(HttpParseError::HeadersTooLarge),
                     LineRead::Line(trailer) => {
+                        if !trailer.ends_with('\n') {
+                            break;
+                        }
                         if trailer.trim_end_matches(['\r', '\n']).is_empty() {
                             ended = true;
                             break;
@@ -685,6 +716,55 @@ mod tests {
         assert_eq!(parse_range_header("bytes=abc-def", 10), None);
         assert_eq!(parse_range_header("items=0-5", 10), None);
         assert_eq!(parse_range_header("bytes=-", 10), None);
+    }
+
+    #[test]
+    fn rejects_duplicate_framing_headers_signed_lengths_and_non_utf8() {
+        let cases: &[&[u8]] = &[
+            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nContent-Length: 10\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: +5\r\n\r\nhello",
+            b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n+3\r\nabc\r\n0\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r",
+            b"GET /\xff HTTP/1.1\r\nHost: a\r\n\r\n",
+        ];
+        for raw in cases {
+            assert!(
+                matches!(
+                    parse_raw(raw, HttpLimits::default()),
+                    Err(HttpParseError::BadRequest(_))
+                ),
+                "expected BadRequest for {:?}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+
+        // Duplicate Connection headers must merge instead of overwriting 'close'.
+        let dup_conn =
+            b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\nConnection: keep-alive\r\n\r\n";
+        let req = parse_raw(dup_conn, HttpLimits::default()).unwrap().unwrap();
+        assert!(!req.wants_keep_alive());
+
+        // Duplicate header lines must still count against max_header_count.
+        let tiny = HttpLimits {
+            max_request_line_bytes: 128,
+            max_header_count: 2,
+            max_header_bytes: 512,
+            max_body_bytes: 32,
+        };
+        let dup_spam = b"GET / HTTP/1.1\r\nHost: a\r\nX-A: 1\r\nX-A: 2\r\n\r\n";
+        assert!(matches!(
+            parse_raw(dup_spam, tiny),
+            Err(HttpParseError::HeadersTooLarge)
+        ));
+
+        // Truncated header terminator with bare CR (no LF) must report EOF error.
+        let bare_cr = b"GET / HTTP/1.1\r\nHost: a\r\n\r";
+        assert!(matches!(
+            parse_raw(bare_cr, HttpLimits::default()),
+            Err(HttpParseError::Io(_))
+        ));
     }
 
     #[test]

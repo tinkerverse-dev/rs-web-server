@@ -187,6 +187,24 @@ fn static_range_206_416_and_traversal_protection() {
     let (st403, _, _) = read_http_response(&mut reader);
     assert!(st403.starts_with("HTTP/1.1 403"));
 
+    // HEAD with Range on a static file must return 206 headers and zero body bytes.
+    let mut head_stream = TcpStream::connect(addr).unwrap();
+    head_stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    head_stream
+        .write_all(
+            b"HEAD /files/payload.txt HTTP/1.1\r\nHost: localhost\r\nRange: bytes=2-6\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+    let mut head_raw = Vec::new();
+    head_stream.read_to_end(&mut head_raw).unwrap();
+    let head_txt = String::from_utf8(head_raw).unwrap();
+    assert!(head_txt.starts_with("HTTP/1.1 206 Partial Content"));
+    assert!(head_txt.contains("Content-Range: bytes 2-6/16\r\n"));
+    assert!(head_txt.contains("Content-Length: 5\r\n"));
+    assert!(head_txt.ends_with("\r\n\r\n"));
+
     srv.stop();
 }
 
@@ -213,6 +231,18 @@ fn rejects_malformed_chunked_smuggling_and_oversized_requests() {
         ),
         (
             b"POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            "HTTP/1.1 400",
+        ),
+        (
+            b"POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nContent-Length: 8\r\n\r\n",
+            "HTTP/1.1 400",
+        ),
+        (
+            b"POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: +4\r\n\r\ntest",
+            "HTTP/1.1 400",
+        ),
+        (
+            b"GET /\xff HTTP/1.1\r\nHost: localhost\r\n\r\n",
             "HTTP/1.1 400",
         ),
         (

@@ -1,6 +1,78 @@
 use std::collections::HashMap;
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::io::{self, BufRead, BufReader, Read};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HttpLimits {
+    pub max_request_line_bytes: usize,
+    pub max_header_count: usize,
+    pub max_header_bytes: usize,
+    pub max_body_bytes: usize,
+}
+
+impl Default for HttpLimits {
+    fn default() -> Self {
+        Self {
+            max_request_line_bytes: 8 * 1024,
+            max_header_count: 100,
+            max_header_bytes: 32 * 1024,
+            max_body_bytes: 10 * 1024 * 1024,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum HttpParseError {
+    BadRequest(String),
+    UriTooLong,
+    HeadersTooLarge,
+    PayloadTooLarge,
+    Io(io::Error),
+}
+
+impl HttpParseError {
+    pub fn to_response(&self) -> Option<Response> {
+        match self {
+            HttpParseError::BadRequest(msg) => {
+                Some(Response::new(400, "Bad Request", msg.as_bytes().to_vec()))
+            }
+            HttpParseError::UriTooLong => Some(Response::new(
+                414,
+                "URI Too Long",
+                b"request line exceeds limit".to_vec(),
+            )),
+            HttpParseError::HeadersTooLarge => Some(Response::new(
+                431,
+                "Request Header Fields Too Large",
+                b"headers exceed limit".to_vec(),
+            )),
+            HttpParseError::PayloadTooLarge => Some(Response::new(
+                413,
+                "Payload Too Large",
+                b"request body exceeds limit".to_vec(),
+            )),
+            HttpParseError::Io(_) => None,
+        }
+    }
+}
+
+impl fmt::Display for HttpParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HttpParseError::BadRequest(msg) => write!(f, "bad request: {msg}"),
+            HttpParseError::UriTooLong => write!(f, "request line too long"),
+            HttpParseError::HeadersTooLarge => write!(f, "request headers too large"),
+            HttpParseError::PayloadTooLarge => write!(f, "request payload too large"),
+            HttpParseError::Io(e) => write!(f, "io error: {e}"),
+        }
+    }
+}
+
+impl From<io::Error> for HttpParseError {
+    fn from(err: io::Error) -> Self {
+        HttpParseError::Io(err)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Method {
@@ -48,15 +120,21 @@ impl Request {
     }
 
     pub fn wants_keep_alive(&self) -> bool {
-        match self
-            .header("connection")
-            .map(str::to_ascii_lowercase)
-            .as_deref()
-        {
-            Some("close") => false,
-            Some("keep-alive") => true,
-            _ => self.version != "HTTP/1.0",
+        if let Some(conn) = self.header("connection") {
+            let mut has_keep_alive = false;
+            for token in conn.split(',').map(str::trim) {
+                if token.eq_ignore_ascii_case("close") {
+                    return false;
+                }
+                if token.eq_ignore_ascii_case("keep-alive") {
+                    has_keep_alive = true;
+                }
+            }
+            if has_keep_alive {
+                return true;
+            }
         }
+        self.version != "HTTP/1.0"
     }
 }
 
@@ -96,6 +174,10 @@ impl Response {
     }
 
     pub fn to_bytes(&self, keep_alive: bool) -> Vec<u8> {
+        self.to_bytes_for_method(keep_alive, false)
+    }
+
+    pub fn to_bytes_for_method(&self, keep_alive: bool, suppress_body: bool) -> Vec<u8> {
         let mut head = format!("HTTP/1.1 {} {}\r\n", self.status, self.reason);
         for (k, v) in &self.headers {
             if k.eq_ignore_ascii_case("content-length")
@@ -110,7 +192,7 @@ impl Response {
         let _ = write!(head, "Connection: {conn_val}\r\n");
 
         let mut out = Vec::new();
-        if self.chunked {
+        if self.chunked && !suppress_body {
             head.push_str("Transfer-Encoding: chunked\r\n\r\n");
             out.extend_from_slice(head.as_bytes());
             if !self.body.is_empty() {
@@ -125,7 +207,9 @@ impl Response {
         } else {
             let _ = write!(head, "Content-Length: {}\r\n\r\n", self.body.len());
             out.extend_from_slice(head.as_bytes());
-            out.extend_from_slice(&self.body);
+            if !suppress_body {
+                out.extend_from_slice(&self.body);
+            }
         }
         out
     }
@@ -143,10 +227,15 @@ pub fn parse_range_header(header: &str, total_len: usize) -> Option<RangeSpec> {
         return Some(RangeSpec::Unsatisfiable);
     }
     let (start_str, end_str) = spec.split_once('-')?;
+    let start_str = start_str.trim();
+    let end_str = end_str.trim();
     if total_len == 0 {
         return Some(RangeSpec::Unsatisfiable);
     }
     if start_str.is_empty() {
+        if end_str.is_empty() {
+            return None;
+        }
         let suffix: usize = end_str.parse().ok()?;
         if suffix == 0 {
             return Some(RangeSpec::Unsatisfiable);
@@ -170,24 +259,99 @@ pub fn parse_range_header(header: &str, total_len: usize) -> Option<RangeSpec> {
     Some(RangeSpec::Slice(start, end))
 }
 
-pub fn read_request<R: Read>(reader: &mut BufReader<R>) -> io::Result<Option<Request>> {
-    let mut request_line = String::new();
-    let n = reader.read_line(&mut request_line)?;
-    if n == 0 {
-        return Ok(None);
+enum LineRead {
+    Eof,
+    Line(String),
+    TooLong,
+}
+
+fn read_line_bounded<R: Read>(reader: &mut BufReader<R>, max_bytes: usize) -> io::Result<LineRead> {
+    let mut buf = Vec::new();
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(LineRead::Eof);
+            }
+            let s = String::from_utf8(buf)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 line"))?;
+            return Ok(LineRead::Line(s));
+        }
+
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len() + take > max_bytes {
+                reader.consume(take);
+                return Ok(LineRead::TooLong);
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            let s = String::from_utf8(buf)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 line"))?;
+            return Ok(LineRead::Line(s));
+        }
+
+        let avail_len = available.len();
+        if buf.len() + avail_len > max_bytes {
+            reader.consume(avail_len);
+            return Ok(LineRead::TooLong);
+        }
+        buf.extend_from_slice(available);
+        reader.consume(avail_len);
     }
+}
+
+pub fn read_request<R: Read>(reader: &mut BufReader<R>) -> io::Result<Option<Request>> {
+    match read_request_strict(reader, &HttpLimits::default()) {
+        Ok(req) => Ok(req),
+        Err(HttpParseError::Io(e)) => Err(e),
+        Err(other) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            other.to_string(),
+        )),
+    }
+}
+
+pub fn read_request_strict<R: Read>(
+    reader: &mut BufReader<R>,
+    limits: &HttpLimits,
+) -> Result<Option<Request>, HttpParseError> {
+    let request_line = match read_line_bounded(reader, limits.max_request_line_bytes)? {
+        LineRead::Eof => return Ok(None),
+        LineRead::TooLong => return Err(HttpParseError::UriTooLong),
+        LineRead::Line(line) => line,
+    };
+
     let trimmed = request_line.trim_end_matches(['\r', '\n']);
     if trimmed.is_empty() {
         return Ok(None);
     }
-    let mut parts = trimmed.split_whitespace();
-    let method_str = parts
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing method"))?;
-    let target = parts
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing path"))?;
-    let version = parts.next().unwrap_or("HTTP/1.1").to_string();
+
+    let parts: Vec<&str> = trimmed.split(' ').collect();
+    if parts.len() != 3 {
+        return Err(HttpParseError::BadRequest(
+            "malformed HTTP request line".to_string(),
+        ));
+    }
+    let method_str = parts[0];
+    let target = parts[1];
+    let version = parts[2];
+
+    if method_str.is_empty() || !method_str.bytes().all(|b| b.is_ascii_uppercase()) {
+        return Err(HttpParseError::BadRequest(
+            "invalid HTTP method".to_string(),
+        ));
+    }
+    if target.is_empty() || (!target.starts_with('/') && target != "*") {
+        return Err(HttpParseError::BadRequest(
+            "invalid request target".to_string(),
+        ));
+    }
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        return Err(HttpParseError::BadRequest(
+            "unsupported HTTP version".to_string(),
+        ));
+    }
 
     let (path, query) = match target.split_once('?') {
         Some((p, q)) => (p.to_string(), q.to_string()),
@@ -195,31 +359,76 @@ pub fn read_request<R: Read>(reader: &mut BufReader<R>) -> io::Result<Option<Req
     };
 
     let mut headers = HashMap::new();
+    let mut total_header_bytes = 0usize;
+    let mut terminated = false;
+
     loop {
-        let mut line = String::new();
-        let read = reader.read_line(&mut line)?;
-        if read == 0 {
-            break;
+        let remaining = limits.max_header_bytes.saturating_sub(total_header_bytes);
+        let line = match read_line_bounded(reader, remaining.max(2))? {
+            LineRead::Eof => break,
+            LineRead::TooLong => return Err(HttpParseError::HeadersTooLarge),
+            LineRead::Line(l) => l,
+        };
+        total_header_bytes += line.len();
+        if total_header_bytes > limits.max_header_bytes {
+            return Err(HttpParseError::HeadersTooLarge);
         }
         let clean = line.trim_end_matches(['\r', '\n']);
         if clean.is_empty() {
+            terminated = true;
             break;
         }
-        if let Some((k, v)) = clean.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        if headers.len() >= limits.max_header_count {
+            return Err(HttpParseError::HeadersTooLarge);
         }
+        let Some((k, v)) = clean.split_once(':') else {
+            return Err(HttpParseError::BadRequest(
+                "malformed header line".to_string(),
+            ));
+        };
+        if k.is_empty() || k.bytes().any(|b| b.is_ascii_whitespace()) {
+            return Err(HttpParseError::BadRequest(
+                "invalid header name".to_string(),
+            ));
+        }
+        headers.insert(k.to_ascii_lowercase(), v.trim().to_string());
     }
 
-    let is_chunked = headers
-        .get("transfer-encoding")
-        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+    if !terminated {
+        return Err(HttpParseError::Io(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "unexpected EOF before end of headers",
+        )));
+    }
 
-    let body = if is_chunked {
-        read_chunked_body(reader)?
-    } else if let Some(len) = headers
-        .get("content-length")
-        .and_then(|v| v.parse::<usize>().ok())
-    {
+    if version == "HTTP/1.1" && !headers.contains_key("host") {
+        return Err(HttpParseError::BadRequest(
+            "missing required Host header".to_string(),
+        ));
+    }
+
+    let has_te = headers.contains_key("transfer-encoding");
+    let has_cl = headers.contains_key("content-length");
+    if has_te && has_cl {
+        return Err(HttpParseError::BadRequest(
+            "conflicting Transfer-Encoding and Content-Length headers".to_string(),
+        ));
+    }
+
+    let body = if let Some(te) = headers.get("transfer-encoding") {
+        if !te.trim().eq_ignore_ascii_case("chunked") {
+            return Err(HttpParseError::BadRequest(
+                "unsupported Transfer-Encoding".to_string(),
+            ));
+        }
+        read_chunked_body_bounded(reader, limits.max_body_bytes)?
+    } else if let Some(cl_raw) = headers.get("content-length") {
+        let len = cl_raw
+            .parse::<usize>()
+            .map_err(|_| HttpParseError::BadRequest("invalid Content-Length".to_string()))?;
+        if len > limits.max_body_bytes {
+            return Err(HttpParseError::PayloadTooLarge);
+        }
         let mut buf = vec![0u8; len];
         reader.read_exact(&mut buf)?;
         buf
@@ -231,42 +440,259 @@ pub fn read_request<R: Read>(reader: &mut BufReader<R>) -> io::Result<Option<Req
         method: Method::parse(method_str),
         path,
         query,
-        version,
+        version: version.to_string(),
         headers,
         params: HashMap::new(),
         body,
     }))
 }
 
-fn read_chunked_body<R: Read>(reader: &mut BufReader<R>) -> io::Result<Vec<u8>> {
+fn read_chunked_body_bounded<R: Read>(
+    reader: &mut BufReader<R>,
+    max_body_bytes: usize,
+) -> Result<Vec<u8>, HttpParseError> {
     let mut out = Vec::new();
     loop {
-        let mut size_line = String::new();
-        reader.read_line(&mut size_line)?;
+        let size_line = match read_line_bounded(reader, 1024)? {
+            LineRead::Eof => {
+                return Err(HttpParseError::BadRequest(
+                    "unexpected EOF in chunked body".to_string(),
+                ));
+            }
+            LineRead::TooLong => {
+                return Err(HttpParseError::BadRequest(
+                    "chunk size line too long".to_string(),
+                ));
+            }
+            LineRead::Line(l) => l,
+        };
+        if !size_line.ends_with('\n') {
+            return Err(HttpParseError::BadRequest(
+                "unterminated chunk size line".to_string(),
+            ));
+        }
         let hex_part = size_line
             .trim_end_matches(['\r', '\n'])
             .split(';')
             .next()
             .unwrap_or("")
             .trim();
+        if hex_part.is_empty() {
+            return Err(HttpParseError::BadRequest("empty chunk size".to_string()));
+        }
         let chunk_len = usize::from_str_radix(hex_part, 16)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size"))?;
+            .map_err(|_| HttpParseError::BadRequest("invalid chunk size".to_string()))?;
         if chunk_len == 0 {
-            let mut trailer = String::new();
-            loop {
-                trailer.clear();
-                let n = reader.read_line(&mut trailer)?;
-                if n == 0 || trailer.trim_end_matches(['\r', '\n']).is_empty() {
-                    break;
+            let mut ended = false;
+            for _ in 0..32 {
+                match read_line_bounded(reader, 1024)? {
+                    LineRead::Eof => break,
+                    LineRead::TooLong => return Err(HttpParseError::HeadersTooLarge),
+                    LineRead::Line(trailer) => {
+                        if trailer.trim_end_matches(['\r', '\n']).is_empty() {
+                            ended = true;
+                            break;
+                        }
+                    }
                 }
+            }
+            if !ended {
+                return Err(HttpParseError::BadRequest(
+                    "unterminated final chunk".to_string(),
+                ));
             }
             break;
         }
+        if out.len().saturating_add(chunk_len) > max_body_bytes {
+            return Err(HttpParseError::PayloadTooLarge);
+        }
         let mut chunk = vec![0u8; chunk_len];
-        reader.read_exact(&mut chunk)?;
+        reader
+            .read_exact(&mut chunk)
+            .map_err(|_| HttpParseError::BadRequest("truncated chunk payload".to_string()))?;
         out.extend_from_slice(&chunk);
         let mut crlf = [0u8; 2];
-        reader.read_exact(&mut crlf)?;
+        reader
+            .read_exact(&mut crlf)
+            .map_err(|_| HttpParseError::BadRequest("missing chunk terminator".to_string()))?;
+        if crlf != *b"\r\n" {
+            return Err(HttpParseError::BadRequest(
+                "invalid chunk CRLF terminator".to_string(),
+            ));
+        }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        parse_range_header, read_request_strict, HttpLimits, HttpParseError, Method, RangeSpec,
+        Response,
+    };
+    use std::io::BufReader;
+
+    fn parse_raw(raw: &[u8], limits: HttpLimits) -> Result<Option<super::Request>, HttpParseError> {
+        let mut reader = BufReader::new(raw);
+        read_request_strict(&mut reader, &limits)
+    }
+
+    #[test]
+    fn parses_valid_request_and_connection_keep_alive_tokens() {
+        let raw = b"GET /items?sort=asc HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive, close\r\n\r\n";
+        let req = parse_raw(raw, HttpLimits::default()).unwrap().unwrap();
+        assert_eq!(req.method, Method::Get);
+        assert_eq!(req.path, "/items");
+        assert_eq!(req.query, "sort=asc");
+        assert!(!req.wants_keep_alive());
+
+        let http10 = b"GET / HTTP/1.0\r\n\r\n";
+        let req10 = parse_raw(http10, HttpLimits::default()).unwrap().unwrap();
+        assert!(!req10.wants_keep_alive());
+    }
+
+    #[test]
+    fn rejects_malformed_request_lines_headers_and_smuggling() {
+        let cases: &[&[u8]] = &[
+            b"GET /\r\nHost: a\r\n\r\n",
+            b"GET / HTTP/2.0\r\nHost: a\r\n\r\n",
+            b"GET / HTTP/1.1\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nBadHeaderNoColon\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\n: empty-name\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: nope\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        ];
+        for raw in cases {
+            assert!(
+                matches!(
+                    parse_raw(raw, HttpLimits::default()),
+                    Err(HttpParseError::BadRequest(_))
+                ),
+                "expected BadRequest for {:?}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+    }
+
+    #[test]
+    fn enforces_request_line_header_and_body_limits() {
+        let tiny = HttpLimits {
+            max_request_line_bytes: 24,
+            max_header_count: 2,
+            max_header_bytes: 40,
+            max_body_bytes: 8,
+        };
+        assert!(matches!(
+            parse_raw(
+                b"GET /very-long-request-path HTTP/1.1\r\nHost: a\r\n\r\n",
+                tiny
+            ),
+            Err(HttpParseError::UriTooLong)
+        ));
+        assert!(matches!(
+            parse_raw(
+                b"GET / HTTP/1.1\r\nHost: a\r\nX-A: 1\r\nX-B: 2\r\n\r\n",
+                tiny
+            ),
+            Err(HttpParseError::HeadersTooLarge)
+        ));
+        assert!(matches!(
+            parse_raw(
+                b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9\r\n\r\n123456789",
+                tiny
+            ),
+            Err(HttpParseError::PayloadTooLarge)
+        ));
+        assert!(matches!(
+            parse_raw(
+                b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n9\r\n123456789\r\n0\r\n\r\n",
+                tiny
+            ),
+            Err(HttpParseError::PayloadTooLarge)
+        ));
+    }
+
+    #[test]
+    fn rejects_malformed_and_truncated_chunked_bodies() {
+        let bad_hex = b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\n";
+        assert!(matches!(
+            parse_raw(bad_hex, HttpLimits::default()),
+            Err(HttpParseError::BadRequest(_))
+        ));
+
+        let bad_crlf =
+            b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcXX0\r\n\r\n";
+        assert!(matches!(
+            parse_raw(bad_crlf, HttpLimits::default()),
+            Err(HttpParseError::BadRequest(_))
+        ));
+
+        let truncated = b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhi";
+        assert!(matches!(
+            parse_raw(truncated, HttpLimits::default()),
+            Err(HttpParseError::BadRequest(_))
+        ));
+
+        let missing_end = b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n";
+        assert!(matches!(
+            parse_raw(missing_end, HttpLimits::default()),
+            Err(HttpParseError::BadRequest(_))
+        ));
+    }
+
+    #[test]
+    fn parses_range_header_edge_cases() {
+        assert_eq!(
+            parse_range_header("bytes=2-5", 10),
+            Some(RangeSpec::Slice(2, 5))
+        );
+        assert_eq!(
+            parse_range_header("bytes=5-", 10),
+            Some(RangeSpec::Slice(5, 9))
+        );
+        assert_eq!(
+            parse_range_header("bytes=-4", 10),
+            Some(RangeSpec::Slice(6, 9))
+        );
+        assert_eq!(
+            parse_range_header("bytes=-99", 10),
+            Some(RangeSpec::Slice(0, 9))
+        );
+        assert_eq!(
+            parse_range_header("bytes=0-99", 10),
+            Some(RangeSpec::Slice(0, 9))
+        );
+        assert_eq!(
+            parse_range_header("bytes=-0", 10),
+            Some(RangeSpec::Unsatisfiable)
+        );
+        assert_eq!(
+            parse_range_header("bytes=7-3", 10),
+            Some(RangeSpec::Unsatisfiable)
+        );
+        assert_eq!(
+            parse_range_header("bytes=10-12", 10),
+            Some(RangeSpec::Unsatisfiable)
+        );
+        assert_eq!(
+            parse_range_header("bytes=0-1", 0),
+            Some(RangeSpec::Unsatisfiable)
+        );
+        assert_eq!(
+            parse_range_header("bytes=0-1, 3-4", 10),
+            Some(RangeSpec::Unsatisfiable)
+        );
+        assert_eq!(parse_range_header("bytes=abc-def", 10), None);
+        assert_eq!(parse_range_header("items=0-5", 10), None);
+        assert_eq!(parse_range_header("bytes=-", 10), None);
+    }
+
+    #[test]
+    fn head_response_keeps_content_length_without_body_bytes() {
+        let resp = Response::new(200, "OK", b"hello world".to_vec());
+        let wire = resp.to_bytes_for_method(false, true);
+        let text = String::from_utf8(wire).unwrap();
+        assert!(text.contains("Content-Length: 11\r\n"));
+        assert!(text.ends_with("\r\n\r\n"));
+    }
 }

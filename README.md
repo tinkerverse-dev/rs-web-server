@@ -1,33 +1,73 @@
 # rs-web-server
 
-A multi-threaded HTTP/1.1 server written in pure Rust (`std::net::TcpListener`, `std::sync::{mpsc, Arc, Mutex}`). It manages concurrent connections using a bounded worker thread pool and implements routing, middleware chains, `Keep-Alive` connection reuse, `Transfer-Encoding: chunked` framing, and `206 Partial Content` / `416 Range Not Satisfiable` byte-range static serving.
+A multi-threaded HTTP/1.1 server written in pure Rust (`std::net::TcpListener`, `std::sync::{mpsc, Arc, Mutex}`, zero external crates). It serves concurrent clients via a bounded worker `ThreadPool` with strict request framing limits, parameterized routing, composable middleware, persistent `Keep-Alive` sockets, `Transfer-Encoding: chunked` framing, and safe static file serving with HTTP byte-range (`206`/`416`) support.
 
-## Features
+## Architecture
 
-- Fixed-size `ThreadPool` with graceful shutdown on drop
-- Parameterized route matching (`/users/:id`) and composable middleware chain
-- Persistent `HTTP/1.1` `Keep-Alive` request loop per socket
-- Request and response `Transfer-Encoding: chunked` encoding and decoding
-- Static file serving with canonical path-traversal protection and HTTP byte `Range` support (`206` and `416`)
+```text
+  TCP Client (HTTP/1.1 Keep-Alive / Chunked / Range)
+         |
+         v
+  src/server.rs      Non-blocking accept loop + shutdown AtomicBool
+         |
+         v
+  src/pool.rs        Bounded mpsc ThreadPool (graceful drain on Drop)
+         |
+         v
+  src/http.rs        Bounded line/header/body parser (400/413/414/431),
+         |           TE+CL smuggling rejection, Range & chunked codecs
+         v
+  src/router.rs      Middleware chain -> :param routes -> static handler
+                     (percent-decode, canonical root jail, 206/416/403/405)
+```
 
-## Project Structure
+## Module Layout
 
-- `src/pool.rs`: Worker thread pool backed by `mpsc` channel
-- `src/http.rs`: HTTP/1.1 parser, chunked decoder/encoder, and Range header parser
-- `src/router.rs`: Dynamic path router, middleware pipeline, and static file handler
-- `src/server.rs`: Non-blocking accept loop with cooperative shutdown signal
-- `src/main.rs`: Standalone CLI binary (`--addr`, `--root`)
-- `tests/integration.rs`: Live TCP loopback tests covering Keep-Alive, chunked framing, Range 206/416, and traversal blocking
+- `src/http.rs`: Bounded HTTP/1.1 parser (`HttpLimits`, `HttpParseError`), `Request`/`Response` codecs, `HEAD` body suppression, chunked framing, and `Range` parsing
+- `src/router.rs`: Parameterized route matching (`/users/:id`), ordered middleware chain, percent-decoding static file handler with canonical traversal/symlink protection
+- `src/pool.rs`: Fixed-size worker thread pool backed by `std::sync::mpsc`
+- `src/server.rs`: Cooperative accept loop, per-connection `Keep-Alive` loop, and HTTP error emission (`400`/`413`/`414`/`431`)
+- `src/main.rs`: Standalone CLI entrypoint (`--addr`, `--root`)
+- `tests/integration.rs`: Live loopback TCP tests (concurrent Keep-Alive, chunked, Range 206/416, encoded traversal, malformed/oversized frames, abrupt EOF)
 
-## Running and Testing
+## Usage
 
 ```sh
-cargo run -- --addr 127.0.0.1:8080 --root .
+cargo run -- --addr 127.0.0.1:8080 --root ./public
+```
+
+Example byte-range request and response:
+
+```http
+GET /static/payload.txt HTTP/1.1
+Host: localhost
+Range: bytes=2-6
+
+HTTP/1.1 206 Partial Content
+Content-Type: text/plain; charset=utf-8
+Accept-Ranges: bytes
+Content-Range: bytes 2-6/16
+Connection: keep-alive
+Content-Length: 5
+
+23456
+```
+
+## Verification
+
+```sh
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test --verbose
 ```
 
+## Design Trade-offs
+
+- **Thread-per-connection pool over epoll/kqueue**: Each accepted socket occupies a worker thread with a 2-second read timeout. This keeps the stdlib implementation portable across macOS and Linux without unsafe FFI, while bounding concurrency to the configured pool size.
+- **Strict request framing**: Missing `Host` on `HTTP/1.1`, simultaneous `Transfer-Encoding` + `Content-Length`, malformed chunk terminators, and oversized lines/headers/bodies are rejected immediately with `400`/`413`/`414`/`431` and `Connection: close`.
+- **Single-range static serving**: Single byte ranges (`bytes=a-b`, `bytes=a-`, `bytes=-n`) return `206 Partial Content`, while multi-range requests return `416 Range Not Satisfiable` instead of generating `multipart/byteranges` envelopes.
+- **Scope limits**: TLS, HTTP/2, and `multipart/byteranges` are outside the scope of this minimal stdlib server.
+
 ## License
 
-MIT
+MIT License. See [LICENSE](LICENSE).

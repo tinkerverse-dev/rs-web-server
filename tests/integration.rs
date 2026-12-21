@@ -2,11 +2,12 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rs_web_server::http::{Method, Request, Response};
+use rs_web_server::http::{HttpLimits, Method, Request, Response};
 use rs_web_server::router::Router;
-use rs_web_server::server::start_server;
+use rs_web_server::server::{start_server, start_server_with_limits};
 
 struct TempDirGuard(PathBuf);
 
@@ -108,7 +109,6 @@ fn dynamic_routes_middleware_keep_alive_and_chunked() {
         .unwrap();
     let mut reader = BufReader::new(stream.try_clone().unwrap());
 
-    // Request 1 & Request 2 on the same Keep-Alive TCP connection
     stream
         .write_all(b"GET /users/42 HTTP/1.1\r\nHost: localhost\r\n\r\n")
         .unwrap();
@@ -167,11 +167,133 @@ fn static_range_206_416_and_traversal_protection() {
 
     stream
         .write_all(
+            b"GET /files/payload.txt HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-1, 4-5\r\n\r\n",
+        )
+        .unwrap();
+    let (st_multi, _, _) = read_http_response(&mut reader);
+    assert!(st_multi.starts_with("HTTP/1.1 416"));
+
+    stream
+        .write_all(b"GET /files/%2e%2e/%2e%2e/etc/passwd HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    let (st_enc, _, _) = read_http_response(&mut reader);
+    assert!(st_enc.starts_with("HTTP/1.1 403"));
+
+    stream
+        .write_all(
             b"GET /files/../../etc/passwd HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
         )
         .unwrap();
     let (st403, _, _) = read_http_response(&mut reader);
     assert!(st403.starts_with("HTTP/1.1 403"));
 
+    srv.stop();
+}
+
+#[test]
+fn rejects_malformed_chunked_smuggling_and_oversized_requests() {
+    let mut router = Router::new();
+    router.add_route(Method::Post, "/upload", |req: &Request| {
+        Response::new(200, "OK", req.body.clone())
+    });
+
+    let limits = HttpLimits {
+        max_request_line_bytes: 256,
+        max_header_count: 8,
+        max_header_bytes: 512,
+        max_body_bytes: 32,
+    };
+    let srv = start_server_with_limits("127.0.0.1:0", 2, router, limits).unwrap();
+    let addr = srv.local_addr();
+
+    let bad_requests: &[(&[u8], &str)] = &[
+        (
+            b"POST /upload HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\n",
+            "HTTP/1.1 400",
+        ),
+        (
+            b"POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            "HTTP/1.1 400",
+        ),
+        (
+            b"POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 64\r\n\r\n",
+            "HTTP/1.1 413",
+        ),
+    ];
+
+    for (raw, expected_prefix) in bad_requests {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        s.write_all(raw).unwrap();
+        let mut reader = BufReader::new(s);
+        let (status, _, _) = read_http_response(&mut reader);
+        assert!(
+            status.starts_with(expected_prefix),
+            "expected {expected_prefix}, got {status:?}"
+        );
+    }
+
+    // Abrupt partial request followed by drop must leave server healthy.
+    {
+        let mut partial = TcpStream::connect(addr).unwrap();
+        partial
+            .write_all(b"GET /upload HTTP/1.1\r\nHost: lo")
+            .unwrap();
+    }
+
+    let mut healthy = TcpStream::connect(addr).unwrap();
+    healthy
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    healthy
+        .write_all(
+            b"POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+        )
+        .unwrap();
+    let mut reader = BufReader::new(healthy);
+    let (st, _, body) = read_http_response(&mut reader);
+    assert!(st.starts_with("HTTP/1.1 200"));
+    assert_eq!(body, b"ok");
+
+    srv.stop();
+}
+
+#[test]
+fn concurrent_keep_alive_clients_share_worker_pool_cleanly() {
+    let mut router = Router::new();
+    router.add_route(Method::Get, "/echo/:tag", |req: &Request| {
+        let tag = req.param("tag").unwrap_or("");
+        Response::new(200, "OK", tag.as_bytes().to_vec())
+    });
+
+    let srv = start_server("127.0.0.1:0", 4, router).unwrap();
+    let addr = srv.local_addr();
+
+    let mut handles = Vec::new();
+    for client_id in 0..8 {
+        handles.push(thread::spawn(move || {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+            for seq in 0..4 {
+                let conn = if seq == 3 { "close" } else { "keep-alive" };
+                let tag = format!("c{client_id}_r{seq}");
+                let req = format!(
+                    "GET /echo/{tag} HTTP/1.1\r\nHost: localhost\r\nConnection: {conn}\r\n\r\n"
+                );
+                stream.write_all(req.as_bytes()).unwrap();
+                let (st, _, body) = read_http_response(&mut reader);
+                assert!(st.starts_with("HTTP/1.1 200"));
+                assert_eq!(body, tag.as_bytes());
+            }
+        }));
+    }
+
+    for h in handles {
+        h.join().unwrap();
+    }
     srv.stop();
 }

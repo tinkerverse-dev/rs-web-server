@@ -1,5 +1,8 @@
 # rs-web-server
 
+[![CI](https://github.com/tinkerverse-dev/rs-web-server/actions/workflows/ci.yml/badge.svg)](https://github.com/tinkerverse-dev/rs-web-server/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 A multi-threaded HTTP/1.1 server written in pure Rust (`std::net::TcpListener`, `std::sync::{mpsc, Arc, Mutex}`, zero external crates). It serves concurrent clients via a bounded worker `ThreadPool` with strict request framing limits, parameterized routing, composable middleware, persistent `Keep-Alive` sockets, `Transfer-Encoding: chunked` framing, and safe static file serving with HTTP byte-range (`206`/`416`) support.
 
 ## Architecture
